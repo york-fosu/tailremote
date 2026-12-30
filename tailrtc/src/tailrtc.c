@@ -185,6 +185,15 @@ void tailrtc_free_resources(tailrtc_t *rtc)
 
 tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
 {
+    return tailrtc_create_bound(config, 0, 0, 0);
+}
+
+tailrtc_t *tailrtc_create_bound(const tailrtc_config_t *config, uint16_t udp_port,
+                                 uint16_t advertised_port, uint32_t if_index)
+{
+#if !defined(__APPLE__)
+    if (if_index != 0) return NULL;
+#endif
 #if defined(_WIN32)
     if (ensure_wsa_init() != 0) {
         return NULL;
@@ -248,7 +257,8 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
     }
 
     int dual_stack = 0;
-    rtc->sock = socket(AF_INET6, SOCK_DGRAM, 0);
+    /* A mapped IPv4 session must reply on the LAN interface the user chose. */
+    rtc->sock = if_index ? TAILRTC_INVALID_SOCK : socket(AF_INET6, SOCK_DGRAM, 0);
     if (tailrtc_sock_is_valid(rtc->sock)) {
         int v6only = 0;
         if (tailrtc_setsockopt(rtc->sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) == 0) {
@@ -256,7 +266,7 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
             memset(&bind6, 0, sizeof(bind6));
             bind6.sin6_family = AF_INET6;
             bind6.sin6_addr = in6addr_any;
-            bind6.sin6_port = 0;
+            bind6.sin6_port = htons(udp_port);
             if (bind(rtc->sock, (struct sockaddr *)&bind6, sizeof(bind6)) == 0) {
                 socklen_t alen6 = sizeof(bind6);
                 if (getsockname(rtc->sock, (struct sockaddr *)&bind6, &alen6) == 0) {
@@ -277,10 +287,17 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
             return NULL;
         }
         struct sockaddr_in bind4;
+#if defined(__APPLE__)
+        if (if_index && tailrtc_setsockopt(rtc->sock, IPPROTO_IP, IP_BOUND_IF,
+                                            &if_index, sizeof(if_index)) != 0) {
+            tailrtc_destroy(rtc);
+            return NULL;
+        }
+#endif
         memset(&bind4, 0, sizeof(bind4));
         bind4.sin_family = AF_INET;
         bind4.sin_addr.s_addr = htonl(INADDR_ANY);
-        bind4.sin_port = 0;
+        bind4.sin_port = htons(udp_port);
         if (bind(rtc->sock, (struct sockaddr *)&bind4, sizeof(bind4)) != 0) {
             tailrtc_destroy(rtc);
             return NULL;
@@ -293,6 +310,7 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
         rtc->local_port = ntohs(bind4.sin_port);
     }
     rtc->is_dual_stack = dual_stack;
+    rtc->advertised_port = advertised_port ? advertised_port : rtc->local_port;
     set_nonblocking(rtc->sock);
     disable_udp_connreset(rtc->sock);
     int buf_sz = 1024 * 1024;
@@ -479,7 +497,7 @@ static int generate_session_answer(const tailrtc_t *rtc,
     ap.accept_audio = accept_audio;
     ap.accept_application = accept_application;
     ap.sdp_version = rtc->sdp_version;
-    ap.local_port = rtc->local_port;
+    ap.local_port = rtc->advertised_port;
     ap.host_ips = host_ips;
     ap.host_ip_count = host_ip_count;
     return tailrtc_sdp_generate_answer(&ap, answer_buf, answer_cap);

@@ -1,5 +1,6 @@
 import AppKit
 import IOKit
+import Network
 
 @MainActor
 final class HostController {
@@ -17,8 +18,12 @@ final class HostController {
     let dropProbe = DropTargetProbe()
     var nativeFileDrag = NativeFileDrag()
 
-    init(displays: PlatformDisplays? = nil) {
+    init(displays: PlatformDisplays? = nil, directSettingsURL: URL = SettingsStore.defaultURL,
+         directInterfaces: @escaping () -> [DirectNetworkInterface] = DirectNetwork.interfaces) {
         self.displays = displays ?? PlatformDisplays()
+        self.directInterfaces = directInterfaces
+        self.directSettingsURL = directSettingsURL
+        self.directConfig = SettingsStore.loadDirectNetwork(from: directSettingsURL, firstRunEnabled: false)
     }
     lazy var pasteAtAction: @MainActor (_ normX: Double, _ normY: Double, _ displayID: CGDirectDisplayID) async -> Bool = { [weak self] normX, normY, displayID in
         guard let self else { return false }
@@ -29,8 +34,11 @@ final class HostController {
     var peersDiscoverer: (@Sendable ([TSAccess.Node], Bool) async throws -> [[String: Any]])?
     var networkError: String?
     var displayError: String?
-    var directConfig: DirectNetworkConfig = SettingsStore.loadDirectNetwork()
-    private var directListening = false
+    private let directSettingsURL: URL
+    let directInterfaces: () -> [DirectNetworkInterface]
+    var directConfig: DirectNetworkConfig
+    let campusActivity = CampusActivity()
+    private(set) var directListening = false
     var directError: String?
     var onDirectConfigChanged: ((DirectNetworkConfig, @escaping @MainActor (Error?) -> Void) -> Void)?
     private var directUpdating = false
@@ -87,18 +95,21 @@ final class HostController {
     }
 
     @inline(never)
-    private func buildNextDirectConfig(enabled: Bool?, port: UInt16?, rotateToken: Bool) throws -> DirectNetworkConfig {
+    private func buildNextDirectConfig(enabled: Bool?, port: UInt16?, rotateToken: Bool, mapping: CampusMapping? = nil, codeFixed: Bool?) throws -> DirectNetworkConfig {
         var next = directConfig
         if let enabled { next.enabled = enabled }
         if let port {
             guard DirectNetworkConfig.isValidPort(port) else {
-                throw PlatformError("Direct port must be between 1024 and 65535 (excluding 7443 and 17581).", status: 400)
+                throw PlatformError("Direct port must be between 1024 and 65535 (excluding 7443, 17581 and 17582).", status: 400)
             }
             next.port = port
         }
-        if rotateToken || (next.enabled && next.token.isEmpty) {
-            next.token = DirectNetworkConfig.generateToken()
+        if let mapping {
+            next.mapping = mapping
+            _ = try next.selectedLAN()
         }
+        if let codeFixed { next.codeFixed = codeFixed }
+        next.prepareCode(wasListening: directListening, rotate: rotateToken)
         return next
     }
 
@@ -106,6 +117,7 @@ final class HostController {
         enabled: Bool? = nil,
         port: UInt16? = nil,
         rotateToken: Bool = false,
+        mapping: CampusMapping? = nil, codeFixed: Bool? = nil,
         completion: @escaping @MainActor (Result<DirectNetworkConfig, Error>) -> Void
     ) {
         if directUpdating {
@@ -114,12 +126,12 @@ final class HostController {
                     completion(.failure(PlatformError("Host unavailable.", status: 500)))
                     return
                 }
-                self.runUpdateDirect(enabled: enabled, port: port, rotateToken: rotateToken, completion: completion)
+                self.runUpdateDirect(enabled: enabled, port: port, rotateToken: rotateToken, mapping: mapping, codeFixed: codeFixed, completion: completion)
             }
             return
         }
         directUpdating = true
-        runUpdateDirect(enabled: enabled, port: port, rotateToken: rotateToken, completion: completion)
+        runUpdateDirect(enabled: enabled, port: port, rotateToken: rotateToken, mapping: mapping, codeFixed: codeFixed, completion: completion)
     }
 
     private func finishDirectUpdate() {
@@ -135,11 +147,12 @@ final class HostController {
         enabled: Bool?,
         port: UInt16?,
         rotateToken: Bool,
+        mapping: CampusMapping? = nil, codeFixed: Bool?,
         completion: @escaping @MainActor (Result<DirectNetworkConfig, Error>) -> Void
     ) {
         let next: DirectNetworkConfig
         do {
-            next = try buildNextDirectConfig(enabled: enabled, port: port, rotateToken: rotateToken)
+            next = try buildNextDirectConfig(enabled: enabled, port: port, rotateToken: rotateToken, mapping: mapping, codeFixed: codeFixed)
         } catch {
             directError = error.localizedDescription
             finishDirectUpdate()
@@ -152,14 +165,24 @@ final class HostController {
                 return
             }
             if let changeError {
-                self.directError = changeError.localizedDescription
+                let error: Error
+                if (changeError as? NWError) == .posix(.EADDRINUSE) ||
+                   (changeError as? POSIXError)?.code == .EADDRINUSE {
+                    let message = AppLanguage.shared.resolvedCode.hasPrefix("zh")
+                        ? "TCP 端口 \(next.port) 已占用。如果原版正在直连，请先将它关闭，再试一次。"
+                        : "TCP port \(next.port) is busy. Turn off Direct in the other app, then retry."
+                    error = PlatformError(message, status: 409)
+                } else {
+                    error = changeError
+                }
+                self.directError = error.localizedDescription
                 self.finishDirectUpdate()
-                completion(.failure(changeError))
+                completion(.failure(error))
                 return
             }
             do {
-                try SettingsStore.saveDirectNetwork(next)
-                if !next.enabled || next.token != self.directConfig.token {
+                try SettingsStore.saveDirectNetwork(next, to: self.directSettingsURL)
+                if !next.enabled || !next.sameAccess(as: self.directConfig) {
                     self.media.endDirectViewers()
                 }
                 self.directListening = next.enabled
@@ -189,17 +212,21 @@ final class HostController {
     }
 
     func directStatusPayload(includeToken: Bool) -> [String: Any] {
-        let ifaces = DirectNetwork.interfaces()
+        let campus = directConfig.mapping.isConfigured
+            ? [DirectNetworkInterface(name: "campus", address: directConfig.campusAddress, label: "校园网")]
+            : []
+        let ifaces = campus + directInterfaces().filter { $0.address == directConfig.lanAddress }
         let addresses = ifaces.map { iface -> [String: Any] in
+            let port = iface.name == "campus" ? directConfig.campusPort : directConfig.port
             var row: [String: Any] = [
                 "interface": iface.name,
                 "address": iface.address,
                 "label": iface.label,
-                "url": DirectNetwork.baseURL(ip: iface.address, port: directConfig.port)
+                "url": DirectNetwork.baseURL(ip: iface.address, port: port)
             ]
             if includeToken && !directConfig.token.isEmpty {
-                row["shareUrl"] = DirectNetwork.shareURL(ip: iface.address, port: directConfig.port, token: directConfig.token)
-                row["qrUrl"] = DirectNetwork.qrURL(ip: iface.address, port: directConfig.port, token: directConfig.token)
+                row["shareUrl"] = DirectNetwork.shareURL(ip: iface.address, port: port, token: directConfig.token)
+                row["qrUrl"] = DirectNetwork.qrURL(ip: iface.address, port: port, token: directConfig.token)
             }
             return row
         }
@@ -212,7 +239,9 @@ final class HostController {
         if let directError { payload["error"] = directError }
         if includeToken && !directConfig.token.isEmpty {
             payload["token"] = directConfig.token
-            payload["urls"] = ifaces.map { DirectNetwork.shareURL(ip: $0.address, port: directConfig.port, token: directConfig.token) }
+            payload["urls"] = addresses.compactMap { $0["url"] as? String }
+            payload["codeFixed"] = directConfig.codeFixed
+            payload["externalPort"] = Int(directConfig.campusPort)
         }
         return payload
     }

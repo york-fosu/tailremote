@@ -37,29 +37,23 @@ struct HubState: Equatable {
     let updaterState: AppUpdater.State
     let appVersion: String
 
-    static func activeDirectIP(
-        enabled: Bool,
-        token: String,
-        interfaces: [DirectNetworkInterface],
-        selectedAddress: String
-    ) -> String? {
-        guard enabled, !token.isEmpty else { return nil }
-        return interfaces.first(where: { $0.address == selectedAddress })?.address
-            ?? interfaces.first?.address
-    }
+    var mapping = CampusMapping()
+    var codeFixed = true
+    var activity = CampusActivity.Snapshot()
+    var directListening = false
 
+    var campusPort: UInt16 { mapping.externalPort ?? directPort }
+    var usesLAN: Bool { selectedDirectAddress == mapping.lanAddress }
+    var sharingIP: String { usesLAN ? mapping.lanAddress : mapping.campusAddress }
+    var sharingPort: UInt16 { usesLAN ? directPort : campusPort }
     var directShareURL: String? {
-        Self.activeDirectIP(
-            enabled: directEnabled, token: directToken,
-            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
-        ).map { DirectNetwork.shareURL(ip: $0, port: directPort, token: directToken) }
+        guard directEnabled, mapping.isConfigured, !directToken.isEmpty else { return nil }
+        return DirectNetwork.shareURL(ip: sharingIP, port: sharingPort, token: directToken)
     }
 
     var directQRURL: String? {
-        Self.activeDirectIP(
-            enabled: directEnabled, token: directToken,
-            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
-        ).map { DirectNetwork.qrURL(ip: $0, port: directPort, token: directToken) }
+        guard directEnabled, mapping.isConfigured, !directToken.isEmpty else { return nil }
+        return DirectNetwork.qrURL(ip: sharingIP, port: sharingPort, token: directToken)
     }
 }
 
@@ -158,16 +152,16 @@ final class HubViewModel {
         didSet { if directEnabled != oldValue { notifyChange() } }
     }
     var directPort: UInt16 = DirectNetworkConfig.defaultPort {
-        didSet { if directPort != oldValue { notifyChange() } }
+        didSet { if directPort != oldValue { directCopied = false; notifyChange() } }
     }
     var directToken = "" {
-        didSet { if directToken != oldValue { notifyChange() } }
+        didSet { if directToken != oldValue { directCopied = false; notifyChange() } }
     }
     var directInterfaces: [DirectNetworkInterface] = [] {
         didSet { if directInterfaces != oldValue { notifyChange() } }
     }
     var selectedDirectAddress = "" {
-        didSet { if selectedDirectAddress != oldValue { notifyChange() } }
+        didSet { if selectedDirectAddress != oldValue { directCopied = false; notifyChange() } }
     }
     var directError: String? {
         didSet { if directError != oldValue { notifyChange() } }
@@ -175,7 +169,7 @@ final class HubViewModel {
     var directCopied = false {
         didSet { if directCopied != oldValue { notifyChange() } }
     }
-    var shareTab: ShareTab = (UserDefaults.standard.string(forKey: "ShareTab") == "direct" ? .direct : .tailscale) {
+    var shareTab: ShareTab = (UserDefaults.standard.string(forKey: "ShareTab") == "tailscale" ? .tailscale : .direct) {
         didSet {
             #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
             if !UITestHarness.isEnabled(CommandLine.arguments) {
@@ -199,19 +193,8 @@ final class HubViewModel {
         case tailscale, direct
     }
 
-    var directShareURL: String? {
-        HubState.activeDirectIP(
-            enabled: directEnabled, token: directToken,
-            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
-        ).map { DirectNetwork.shareURL(ip: $0, port: directPort, token: directToken) }
-    }
-
-    var directQRURL: String? {
-        HubState.activeDirectIP(
-            enabled: directEnabled, token: directToken,
-            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
-        ).map { DirectNetwork.qrURL(ip: $0, port: directPort, token: directToken) }
-    }
+    var directShareURL: String? { makeState().directShareURL }
+    var directQRURL: String? { makeState().directQRURL }
 
     init(
         host: HostController,
@@ -273,7 +256,11 @@ final class HubViewModel {
             shareTab: shareTab,
             aiCopiedTarget: aiCopiedTarget,
             updaterState: updater.state,
-            appVersion: updater.currentVersion
+            appVersion: updater.currentVersion,
+            mapping: host.directConfig.mapping,
+            codeFixed: host.directConfig.codeFixed,
+            activity: host.campusActivity.snapshot,
+            directListening: host.directListening
         )
     }
 
@@ -319,16 +306,17 @@ final class HubViewModel {
                 updater.checkIfStale()
             }
             if !directInFlight {
-                directEnabled = host.directConfig.enabled
+                directEnabled = host.directListening
             }
             directPort = host.directConfig.port
-            directToken = host.directConfig.token
+            directToken = host.directListening ? host.directConfig.token : ""
             directError = host.directError
-            let ifaces = DirectNetwork.interfaces()
-            directInterfaces = ifaces
-            if !ifaces.contains(where: { $0.address == selectedDirectAddress }) {
-                selectedDirectAddress = ifaces.first?.address ?? ""
+            directInterfaces = host.directInterfaces()
+            if selectedDirectAddress != host.directConfig.lanAddress {
+                selectedDirectAddress = host.directConfig.campusAddress
             }
+            // Listener events are local-only and do not change any of the original fields.
+            notifyChange()
         }
     }
 
@@ -341,7 +329,7 @@ final class HubViewModel {
         background: Bool = false,
         completion: (@MainActor () -> Void)? = nil
     ) {
-        if background && host.access == nil && directEnabled {
+        if shareTab == .direct {
             completion?()
             return
         }
@@ -476,7 +464,7 @@ final class HubViewModel {
             case .success:
                 self.performBatch {
                     self.directPort = self.host.directConfig.port
-                    self.directToken = self.host.directConfig.token
+                    self.directToken = self.host.directListening ? self.host.directConfig.token : ""
                     self.directError = self.host.directError
                 }
             case .failure(let error):
@@ -484,6 +472,22 @@ final class HubViewModel {
                 self.directError = error.localizedDescription
             }
             self.drainDirectEnabled()
+        }
+    }
+
+    func setCodeFixed(_ fixed: Bool) {
+        host.updateDirect(codeFixed: fixed) { [weak self] _ in self?.refreshLocal() }
+    }
+
+    func updateMapping(_ mapping: CampusMapping, completion: @escaping @MainActor (String?) -> Void) {
+        host.updateDirect(mapping: mapping) { [weak self] result in
+            if case .success = result {
+                self?.directCopied = false
+                self?.selectedDirectAddress = mapping.campusAddress
+            }
+            self?.refreshLocal()
+            if case .failure(let error) = result { completion(error.localizedDescription) }
+            else { completion(nil) }
         }
     }
 
@@ -506,10 +510,10 @@ final class HubViewModel {
         }
     }
 
-    func copyDirectURL() {
+    func copyDirectURL(to pasteboard: NSPasteboard = .general) {
         guard let directShareURL else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(directShareURL, forType: .string)
+        pasteboard.clearContents()
+        guard pasteboard.setString(directShareURL, forType: .string) else { return }
         directCopied = true
         directCopyResetWork?.cancel()
         let work = DispatchWorkItem { [weak self] in

@@ -251,9 +251,8 @@ final class DirectSameDeviceTests: XCTestCase {
 
     @MainActor
     func testSameDeviceCoexistenceAndCrossDeviceTakeover() async throws {
-        let host = HostController()
         let token = "A3K9M7"
-        host.directConfig = DirectNetworkConfig(enabled: true, port: 7444, token: token)
+        let host = makeLANSessionFixture(token: token)
         defer { host.media.endDirectViewers() }
 
         guard let displayID = host.displays.list().first?["id"] as? String else {

@@ -86,6 +86,11 @@ typedef struct tailrtc_stats_s {
  */
 tailrtc_t *tailrtc_create(const tailrtc_config_t *config);
 
+/* L18: zero preserves ephemeral allocation. A nonzero port is exclusive and
+ * must be bound exactly or creation fails. Keep the original ABI intact. */
+tailrtc_t *tailrtc_create_bound(const tailrtc_config_t *config, uint16_t udp_port,
+                                 uint16_t advertised_port, uint32_t if_index);
+
 /*
  * Stops the background I/O thread, closes the socket, and frees all resources.
  * Safe to call with NULL.

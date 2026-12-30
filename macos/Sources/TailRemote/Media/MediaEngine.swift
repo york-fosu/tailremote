@@ -34,6 +34,10 @@ struct MediaTransportSessionSnapshot {
 @MainActor
 final class MediaEngine {
     private let backend: TailRTCBackend
+    #if !TAILREMOTE_RELEASE_APP
+    // Session ownership tests negotiate SDP without starting ScreenCaptureKit.
+    var signalingOnlyForTesting = false
+    #endif
     private var sessions: [String: ActiveSession] = [:]
     private var activity: NSObjectProtocol?
     private nonisolated(unsafe) var screenWakeObserver: NSObjectProtocol?
@@ -218,9 +222,20 @@ final class MediaEngine {
     }
 
     func answer(sdp: String, displayID: CGDirectDisplayID, fps: Int, maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
-                preferredCodec: String? = nil, hdr: Bool = false, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false, ownerClientIP: String? = nil, switchDirection: Bool, clientID: String? = nil, trace: Bool = false) async throws -> (sessionID: String, sdp: String) {
+                preferredCodec: String? = nil, hdr: Bool = false, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false,
+                udpPort: UInt16 = 0, advertisedPort: UInt16 = 0, interfaceIndex: UInt32 = 0, campus: CampusActivity? = nil,
+                ownerClientIP: String? = nil, switchDirection: Bool, clientID: String? = nil, trace: Bool = false) async throws -> (sessionID: String, sdp: String) {
         let id = UUID().uuidString
-        let transport = try backend.makeSession()
+        // A browser refresh can race the previous session's disconnect timeout.
+        // Release only the same authenticated client's reservation.
+        if udpPort != 0, direct, let clientID, !clientID.isEmpty, let ownerClientIP,
+           let stale = sessions.first(where: {
+               $0.value.direct && $0.value.transport.udpPort == udpPort &&
+               $0.value.clientID == clientID && $0.value.ownerClientIP == ownerClientIP
+           }) {
+            close(sessionID: stale.key)
+        }
+        let transport = try backend.makeSession(udpPort: udpPort, advertisedPort: advertisedPort, interfaceIndex: interfaceIndex)
         let capture = MediaCapture(transport: transport)
         #if !TAILREMOTE_RELEASE_APP
         if trace, FrameTrace.directory != nil {
@@ -238,7 +253,10 @@ final class MediaEngine {
         )
         session.didFinish = { [weak self] in Task { @MainActor in self?.close(sessionID: id) } }
         session.didCaptureStop = { [weak self] in self?.scheduleCaptureRestart() }
-        session.didStart = { [weak self] in self?.lastSessionError = nil }
+        session.didStart = { [weak self] in
+            self?.lastSessionError = nil
+            campus?.record(\.connected)
+        }
         session.didFail = { [weak self] error in self?.lastSessionError = error.localizedDescription }
         session.wireCallbacks()
 
@@ -275,6 +293,9 @@ final class MediaEngine {
                 fixedBenchmarkBitrateBps: fixedRateBps
             )
             let result = try await transport.negotiateOffer(options) { limits in
+                #if !TAILREMOTE_RELEASE_APP
+                if self.signalingOnlyForTesting { return }
+                #endif
                 session.startPreparing(displayID: displayID, fps: fps, limits: limits, maxSize: maxCaptureSize, showCursor: showCursor)
             }
             guard sessions[id] != nil else { throw MediaError("Session closed.") }

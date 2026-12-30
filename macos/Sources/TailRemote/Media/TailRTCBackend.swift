@@ -22,8 +22,8 @@ final class TailRTCBackend {
     }
 
     @MainActor
-    func makeSession() throws -> TailRTCSession {
-        try TailRTCSession(useSystemAudioCapture: useSystemAudioCapture)
+    func makeSession(udpPort: UInt16 = 0, advertisedPort: UInt16 = 0, interfaceIndex: UInt32 = 0) throws -> TailRTCSession {
+        try TailRTCSession(useSystemAudioCapture: useSystemAudioCapture, udpPort: udpPort, advertisedPort: advertisedPort, interfaceIndex: interfaceIndex)
     }
 }
 
@@ -46,6 +46,7 @@ final class TailRTCCallbackBox: @unchecked Sendable {
 
 final class TailRTCSession: @unchecked Sendable {
     let useSystemAudioCapture: Bool
+    let udpPort: UInt16
     @MainActor var hasAudio: Bool = false
 
     @MainActor var onConnected: (() -> Void)?
@@ -159,7 +160,8 @@ final class TailRTCSession: @unchecked Sendable {
     var contiguousScratch: [UInt8] = []
 
     @MainActor
-    init(useSystemAudioCapture: Bool = true) throws {
+    init(useSystemAudioCapture: Bool = true, udpPort: UInt16 = 0, advertisedPort: UInt16 = 0, interfaceIndex: UInt32 = 0) throws {
+        self.udpPort = udpPort
         self.useSystemAudioCapture = useSystemAudioCapture
         var cfg = tailrtc_config_t()
         let box = TailRTCCallbackBox(session: self)
@@ -245,11 +247,14 @@ final class TailRTCSession: @unchecked Sendable {
         cfg.min_bitrate_bps = 300_000
         cfg.mtu = 1200
 
-        guard let created = tailrtc_create(&cfg) else {
+        guard let created = tailrtc_create_bound(&cfg, udpPort, advertisedPort, interfaceIndex) else {
             box.detach()
             unmanagedBox.release()
             self.callbackBox = nil
             self.callbackBoxPtr = nil
+            if udpPort != 0 {
+                throw PlatformError("无法启用 UDP \(udpPort)。请关闭上一个校园网会话，或检查端口占用后重试。", status: 409)
+            }
             throw MediaError("Failed to initialize TailRTC engine.")
         }
         self.rtc = created

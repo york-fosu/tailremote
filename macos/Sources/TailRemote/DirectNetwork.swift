@@ -6,7 +6,7 @@ struct DirectNetworkConfig: Equatable, Sendable {
     static let defaultPort: UInt16 = 7444
 
     static func isValidPort(_ port: Int) -> Bool {
-        (1024...65535).contains(port) && port != Int(TSAccess.localPort) && port != TSAccess.remotePort
+        (1024...65535).contains(port) && port != 17581 && port != 17582 && port != TSAccess.remotePort
     }
 
     static func isValidPort(_ port: UInt16) -> Bool {
@@ -16,9 +16,16 @@ struct DirectNetworkConfig: Equatable, Sendable {
     var enabled: Bool = false
     var port: UInt16 = defaultPort
     var token: String = ""
+    var campusAddress = ""
+    var lanAddress = ""
+    var codeFixed = true
+    var externalPort: UInt16?   // nil follows the Mac listening port
+    var campusPort: UInt16 { externalPort ?? port }
 
     var dictionary: [String: Any] {
-        ["enabled": enabled, "port": Int(port), "token": token]
+        ["enabled": enabled, "port": Int(port), "token": token,
+         "campusAddress": campusAddress, "lanAddress": lanAddress, "codeFixed": codeFixed,
+         "externalPort": Int(externalPort ?? 0)]
     }
 
     init(enabled: Bool = false, port: UInt16 = defaultPort, token: String = "") {
@@ -34,20 +41,35 @@ struct DirectNetworkConfig: Equatable, Sendable {
         self.enabled = enabled
         self.port = UInt16(port)
         self.token = token
+        codeFixed = JSONObject.bool(dict, "codeFixed") ?? true
+        if let p = JSONObject.int(dict, "externalPort"), Self.isValidPort(p) { externalPort = UInt16(p) }
+        if let address = dict["campusAddress"] as? String, CampusRoute.isPrivateIPv4(address) {
+            campusAddress = address
+        }
+        if let address = dict["lanAddress"] as? String, CampusRoute.isPrivateIPv4(address) {
+            lanAddress = address
+        }
     }
 
     private static let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
     static let shortTokenLength = 6
 
     static func generateToken() -> String {
-        var bytes = [UInt8](repeating: 0, count: shortTokenLength)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        var chars = [UInt8]()
-        chars.reserveCapacity(shortTokenLength)
-        for b in bytes {
-            chars.append(crockfordAlphabet[Int(b & 31)])
-        }
+        var rng = SystemRandomNumberGenerator()
+        let chars = (0..<shortTokenLength).map { _ in crockfordAlphabet.randomElement(using: &rng)! }
         return String(decoding: chars, as: UTF8.self)
+    }
+
+    mutating func prepareCode(wasListening: Bool, rotate: Bool) {
+        guard rotate || (enabled && (token.isEmpty || (!codeFixed && !wasListening))) else { return }
+        let prior = token
+        repeat { token = Self.generateToken() } while token == prior
+    }
+
+    func sameAccess(as other: Self) -> Bool {
+        var copy = self
+        copy.codeFixed = other.codeFixed
+        return copy == other
     }
 
     static func isShortToken(_ token: String) -> Bool {
@@ -470,7 +492,7 @@ enum SettingsStore {
             return URL(fileURLWithPath: override)
         }
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return support.appending(path: "TailRemote/settings.json")
+        return support.appending(path: "TailRemote L18/settings.json")
     }
 
     static func isValidDeviceID(_ raw: String?) -> Bool {
@@ -527,6 +549,7 @@ enum SettingsStore {
 
     static func loadDirectNetwork(
         from url: URL = defaultURL,
+        firstRunEnabled: Bool? = nil,
         tailscaleInstalled: () -> Bool = { TSAccess.isInstalled() }
     ) -> DirectNetworkConfig {
         let root = readDictionary(from: url)
@@ -542,7 +565,7 @@ enum SettingsStore {
                 return DirectNetworkConfig(enabled: enabled, port: port, token: token)
             }
         }
-        return DirectNetworkConfig(enabled: !tailscaleInstalled())
+        return DirectNetworkConfig(enabled: firstRunEnabled ?? !tailscaleInstalled())
     }
 
     static func saveDirectNetwork(_ config: DirectNetworkConfig, to url: URL = defaultURL) throws {

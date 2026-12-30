@@ -34,6 +34,7 @@ final class HubViewController: NSViewController {
     let directCard = DirectShareCard()
 
     // Devices section
+    private let devicesSection = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 9)
     private let devicesTitleLabel = HubTheme.makeLabel("", size: 12, weight: .semibold, color: .secondaryLabelColor)
     private let devicesSpinner = NSProgressIndicator()
     let emptyCard = HubTheme.makeCard(cornerRadius: 14, hasShadow: false)
@@ -99,8 +100,11 @@ final class HubViewController: NSViewController {
         titlebarContainer.addSubview(titlebarBar)
         rootView.addSubview(titlebarContainer)
 
-        tailscaleTabBtn = ShareTabButton(title: "Tailscale") { [weak self] in self?.model.shareTab = .tailscale }
-        directTabBtn = ShareTabButton(title: "LAN / VPN") { [weak self] in self?.model.shareTab = .direct }
+        tailscaleTabBtn = ShareTabButton(title: "Tailscale") { [weak self] in
+            self?.model.shareTab = .tailscale
+            self?.model.refreshPeers()
+        }
+        directTabBtn = ShareTabButton(title: AppLanguage.shared.resolvedCode.hasPrefix("zh") ? "校园网 / LAN" : "Campus / LAN") { [weak self] in self?.model.shareTab = .direct }
         titlebarTabsContainer.layer?.cornerRadius = 8
         titlebarTabsContainer.layer?.cornerCurve = .continuous
         let tabsStack = HubTheme.makeStack([tailscaleTabBtn.control, directTabBtn.control], orientation: .horizontal, alignment: .centerY, spacing: 2)
@@ -184,7 +188,7 @@ final class HubViewController: NSViewController {
         peersCard.addSubview(peersStack)
         peersStack.pinEdges(to: peersCard)
 
-        let devicesSection = HubTheme.makeStack([devicesHeader, emptyCard, peersCard], orientation: .vertical, alignment: .width, spacing: 9)
+        [devicesHeader, emptyCard, peersCard].forEach { devicesSection.addArrangedSubview($0) }
         bodyStack.addArrangedSubview(devicesSection)
 
         // 3. Footer Divider & Footer Bar
@@ -242,6 +246,8 @@ final class HubViewController: NSViewController {
         directCard.onSelectAddress = { [weak self] in self?.model.selectedDirectAddress = $0 }
         directCard.onCopyLink = { [weak self] in self?.model.copyDirectURL() }
         directCard.onRotateToken = { [weak self] in self?.model.rotateDirectToken() }
+        directCard.onSetFixed = { [weak self] fixed in self?.model.setCodeFixed(fixed) }
+        directCard.onMapping = { [weak self] mapping, done in self?.model.updateMapping(mapping, completion: done) }
         directCard.onCopyErrorForAI = { [weak self] in self?.model.copyTroubleshootingForAI(.direct) }
         directCard.onSetPort = { [weak self] port, done in
             guard let self else { done(nil); return }
@@ -274,7 +280,7 @@ final class HubViewController: NSViewController {
 
         // Titlebar tabs & right controls
         let tsActive = state.remoteURL != nil && state.networkError == nil
-        let dnActive = state.directEnabled && state.directError == nil
+        let dnActive = state.directListening
         tailscaleTabBtn.update(selected: state.shareTab == .tailscale, active: tsActive)
         directTabBtn.update(selected: state.shareTab == .direct, active: dnActive)
         titlebarTabsContainer.isHidden = !permissionsReady
@@ -313,12 +319,25 @@ final class HubViewController: NSViewController {
         }
 
         // Devices section
+        let directTab = state.shareTab == .direct
+        devicesSection.isHidden = !permissionsReady || (directTab && state.directEnabled)
         devicesTitleLabel.stringValue = lang.t("devices.title")
-        let showSpinner = state.discovering && state.peers.isEmpty
+        let showSpinner = !directTab && state.discovering && state.peers.isEmpty
         devicesSpinner.isHidden = !showSpinner
         if showSpinner { devicesSpinner.startAnimation(nil) } else { devicesSpinner.stopAnimation(nil) }
 
-        if let error = state.discoveryError, state.peers.isEmpty {
+        if directTab {
+            let chinese = lang.resolvedCode.hasPrefix("zh")
+            devicesTitleLabel.stringValue = chinese ? "如何连接" : "How to connect"
+            emptyCard.isHidden = false
+            peersCard.isHidden = true
+            emptyAICopyButton.isHidden = true
+            emptyIconView.image = HubTheme.symbolImage("safari", size: 22, weight: .regular)
+            emptyTitleLabel.stringValue = CampusRoute.url(state.mapping.campusAddress, port: state.campusPort)
+            emptySubtitleLabel.stringValue = chinese
+                ? "开启直连后，在校园网设备的浏览器输入上方地址和校验码，也可以直接扫码。路由器需将 TCP 和 UDP 转发至 \(state.mapping.lanAddress):\(state.directPort)。"
+                : "Enable direct access, then enter the address and code or scan the QR. Forward TCP and UDP to \(state.mapping.lanAddress):\(state.directPort)."
+        } else if let error = state.discoveryError, state.peers.isEmpty {
             emptyCard.isHidden = false
             peersCard.isHidden = true
             clearPeerRowsIfNeeded()
@@ -361,6 +380,7 @@ final class HubViewController: NSViewController {
         remoteUnlockCheckbox.attributedTitle = NSAttributedString(string: lang.t("footer.remoteUnlock"), attributes: checkboxAttrs)
         remoteUnlockCheckbox.state = state.lockScreenAccess ? .on : .off
         remoteUnlockCheckbox.toolTip = lang.t("footer.remoteUnlockHelp")
+        remoteUnlockCheckbox.isHidden = true
 
         launchAtLoginCheckbox.attributedTitle = NSAttributedString(string: lang.t("footer.launchAtLogin"), attributes: checkboxAttrs)
         launchAtLoginCheckbox.state = state.launchAtLogin ? .on : .off
@@ -451,7 +471,7 @@ final class HubViewController: NSViewController {
             }
         case .idle, .checking:
             let btn = makeFooterHoverControl(hoverTint: .labelColor, hoverAlpha: 0.06)
-            let versionLabel = HubTheme.makeLabel("v\(state.appVersion)", size: 12, weight: .medium, monospaced: true, color: .secondaryLabelColor)
+            let versionLabel = HubTheme.makeLabel("L18  ·  v\(state.appVersion)", size: 12, weight: .medium, monospaced: true, color: .secondaryLabelColor)
             versionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
             let stack = HubTheme.makeStack([versionLabel], orientation: .horizontal, alignment: .centerY, spacing: 5)
             if case .checking = state.updaterState {
@@ -466,7 +486,13 @@ final class HubViewController: NSViewController {
             btn.hoverLabel = versionLabel
             btn.toolTip = lang.t("menu.checkUpdates")
             btn.customAccessibilityLabel = "v\(state.appVersion), \(lang.t("menu.checkUpdates"))"
-            btn.onClick = { updater.checkForUpdates(manual: true) }
+            if L18Build.isApp {
+                btn.toolTip = "TailRemote L18 · 基于 v2.5.1 的本地版"
+                btn.customAccessibilityLabel = btn.toolTip
+                btn.isEnabled = false
+            } else {
+                btn.onClick = { updater.checkForUpdates(manual: true) }
+            }
             next = btn
         }
 

@@ -17,6 +17,7 @@ enum PrivilegedDaemonService {
     }
 
     static func setEnabled(_ enabled: Bool) throws {
+        guard !L18Build.isApp else { throw PlatformError("本地版不使用原版的锁屏守护进程。", status: 403) }
         if enabled {
             try service.register()
         } else {
@@ -134,6 +135,7 @@ final class PrivilegedInputClient: @unchecked Sendable {
     private var MSG_NOSIGNAL_COMPAT: Int32 { 0 }
 
     private func connectLocked() -> Bool {
+        if L18Build.isApp, socketPath == PrivilegedDaemonService.socketPath { return false }
         let sock = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard sock >= 0 else { return false }
         var nosigpipe: Int32 = 1

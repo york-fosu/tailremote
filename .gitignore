@@ -1,9 +1,11 @@
 .build/
 .swiftpm/
 macos/.build/
+macos/.build
 macos/.swiftpm/
 macos/dist/
 .DS_Store
 __pycache__/
 dist/
 tailrtc/.deps/
+tailrtc/.deps

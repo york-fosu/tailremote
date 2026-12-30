@@ -2,6 +2,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import Network
 
 struct HostRequest: Sendable {
     let method: String
@@ -95,6 +96,9 @@ actor HostHTTPServer {
     private var directBoundPort: UInt16 = 0
     private var directGeneration: UInt64 = 0
     var authFailures: [String: [Date]] = [:]
+    let campus: CampusActivity?
+    let directLoopbackOnly: Bool
+    var campusLogins: [String: (peer: String, isCampus: Bool, expires: Date)] = [:]
 
     private let webRoot: URL
     private let handler: Handler
@@ -158,9 +162,13 @@ actor HostHTTPServer {
             TailscaleProxyPeer.isTrustedLoopbackProxy(clientIP: $0, clientPort: $1, serverPort: $2)
         },
         localKey: String = LocalKeyStore.generateKey(),
-        localKeyURL: URL? = nil
+        localKeyURL: URL? = nil,
+        campus: CampusActivity? = nil,
+        directLoopbackOnly: Bool = false
     ) {
         self.pacer = pacer
+        self.campus = campus
+        self.directLoopbackOnly = directLoopbackOnly
         self.listener = TailHTTPServer(host: "127.0.0.1", port: port, pacer: pacer)
         self.webRoot = webRoot
         self.handler = handler
@@ -186,7 +194,7 @@ actor HostHTTPServer {
     private func syncAdvertiser() {
         directAdvertiser.sync(
             remoteURL: remoteAvailable ? remoteOrigin : nil,
-            directPort: directConfig.enabled ? directBoundPort : nil
+            directPort: directConfig.enabled && campus == nil ? directBoundPort : nil
         )
     }
     func waitUntilListening() async throws { try await listener.waitUntilListening() }
@@ -237,6 +245,8 @@ actor HostHTTPServer {
 
         if !config.enabled {
             directConfig = config
+            campusLogins.removeAll()
+            campus?.reset()
             clearAllAuthFailures()
             await stopDirect()
             return
@@ -250,10 +260,15 @@ actor HostHTTPServer {
         }
         guard gen == directGeneration else { return }
 
-        let needsRestart = !listenerAlive || directConfig.port != config.port
+        let needsRestart = !listenerAlive || directConfig.port != config.port ||
+            (campus != nil && directConfig.lanAddress != config.lanAddress)
         guard needsRestart else {
+            if !directConfig.sameAccess(as: config) {
+                campusLogins.removeAll()
+                campus?.reset()
+                clearAllAuthFailures()
+            }
             directConfig = config
-            clearAllAuthFailures()
             directBoundPort = await directListener?.listeningPort ?? config.port
             guard gen == directGeneration else { return }
             syncAdvertiser()
@@ -261,7 +276,22 @@ actor HostHTTPServer {
         }
 
         // Start the new listener before stopping the existing one.
-        let newServer = TailHTTPServer(host: "0.0.0.0", port: config.port, reuse: true, pacer: pacer)
+        let host: String
+        var interface: NWInterface?
+        if directLoopbackOnly {
+            host = "127.0.0.1"
+        } else if campus != nil {
+            let nic = try config.selectedLAN()
+            host = nic.address
+            interface = try await CampusRoute.interface(named: nic.name)
+            guard gen == directGeneration else { return }
+        } else {
+            host = "0.0.0.0"
+        }
+        let activity = campus
+        let newServer = TailHTTPServer(host: host, port: config.port, reuse: campus == nil,
+                                       pacer: pacer, interface: interface,
+                                       onAccept: { activity?.record(\.tcp) })
         let newTask = Task {
             do { try await newServer.run { request in await self.httpResponseDirect(to: request) } }
             catch is CancellationError { }
@@ -290,6 +320,8 @@ actor HostHTTPServer {
         directTask = newTask
         directConfig = config
         directBoundPort = boundPort
+        campusLogins.removeAll()
+        campus?.reset()
         clearAllAuthFailures()
         syncAdvertiser()
 
