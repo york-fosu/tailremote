@@ -15,7 +15,8 @@ for arg in "$@"; do
             ;;
     esac
 done
-sdk_version=$(xcrun --show-sdk-version)
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+sdk_version=$(xcrun --sdk macosx --show-sdk-version)
 arch=${ARCH:-$(uname -m)}
 build_flags=(
   -Xlinker -platform_version -Xlinker macos -Xlinker 13.0 -Xlinker "$sdk_version"
@@ -69,14 +70,14 @@ if [[ "$configuration" == "release" ]]; then
 fi
 swift build -c "$configuration" --arch "$arch" --product TailRemote "${build_flags[@]}"
 products=$(swift build -c "$configuration" --arch "$arch" --show-bin-path)
-app="$PWD/.build/TailRemote.app"
+app="$PWD/.build/TailRemote L18.app"
 
 rm -rf "$app/Contents/Frameworks"
-mkdir -p "$app/Contents/"{MacOS,Resources,Library/LaunchDaemons}
+mkdir -p "$app/Contents/"{MacOS,Resources}
 cp Packaging/Info.plist "$app/Contents/Info.plist"
 rm -f "$app/Contents/Resources/Assets.car"
 cp Packaging/TailRemote.icns "$app/Contents/Resources/"
-cp Packaging/com.reddawn.tailremote.daemon.plist "$app/Contents/Library/LaunchDaemons/"
+cp ../LICENSE ../THIRD_PARTY_LICENSES.md "$app/Contents/Resources/"
 cp "$products/TailRemote" "$app/Contents/MacOS/"
 rsync -a --delete ../web/ "$app/Contents/Resources/Web/"
 

@@ -111,6 +111,7 @@ final class AppUpdater {
     }
 
     func startAutomaticChecks() {
+        guard !L18Build.isApp else { return }
         guard periodicTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + .seconds(6), repeating: .seconds(24 * 60 * 60), leeway: .seconds(60))
@@ -131,6 +132,10 @@ final class AppUpdater {
         showAlerts: Bool = true,
         completion: (@MainActor (String?) -> Void)? = nil
     ) {
+        if L18Build.isApp {
+            completion?("TailRemote L18 is a local build. Upstream updates are disabled.")
+            return
+        }
         if manifestCheckInFlight {
             pendingManualAlert = pendingManualAlert || (manual && showAlerts)
             if let completion { checkWaiters.append(completion) }

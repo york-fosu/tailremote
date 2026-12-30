@@ -2,6 +2,20 @@ import Foundation
 import XCTest
 @testable import TailRemote
 
+// Keep the upstream session assertions and their LAN authority. In L18 this
+// must be a configured interface. These tests need neither the desktop nor IO.
+@MainActor
+func makeLANSessionFixture(token: String) -> HostController {
+    let lan = DirectNetworkInterface(name: "fixture", address: "192.168.1.10", label: "LAN")
+    let host = HostController(directInterfaces: { [lan] })
+    host.directConfig = DirectNetworkConfig(enabled: true, port: 7444, token: token)
+    host.directConfig.lanAddress = lan.address
+    host.media.signalingOnlyForTesting = true
+    host.media.onSessionCountChanged = nil
+    host.media.onAllSessionsClosed = nil
+    return host
+}
+
 final class SessionOwnershipTests: XCTestCase {
     private let sampleSDP = [
         "v=0",
@@ -62,9 +76,8 @@ final class SessionOwnershipTests: XCTestCase {
 
     @MainActor
     func testRemotePeerCannotAccessOrDeleteAnotherPeersSession() async throws {
-        let host = HostController()
         let token = "A3K9M7"
-        host.directConfig = DirectNetworkConfig(enabled: true, port: 7444, token: token)
+        let host = makeLANSessionFixture(token: token)
         defer { host.media.endDirectViewers() }
 
         guard let displayID = host.displays.list().first?["id"] as? String else {
@@ -159,9 +172,8 @@ final class SessionOwnershipTests: XCTestCase {
 
     @MainActor
     func testSameDeviceMultiWindowAndLocalManagementRemainAllowed() async throws {
-        let host = HostController()
         let token = "A3K9M7"
-        host.directConfig = DirectNetworkConfig(enabled: true, port: 7444, token: token)
+        let host = makeLANSessionFixture(token: token)
         defer { host.media.endDirectViewers() }
 
         guard let displayID = host.displays.list().first?["id"] as? String else {

@@ -19,7 +19,7 @@ enum TailRemoteCLI {
     static func activateExistingIfRunning() {
         let myPID = ProcessInfo.processInfo.processIdentifier
         let existing = NSRunningApplication
-            .runningApplications(withBundleIdentifier: "com.reddawn.tailremote")
+            .runningApplications(withBundleIdentifier: L18Build.identifier)
             .contains { $0.processIdentifier != myPID }
         guard existing else { return }
         let status = (try? runOpen(["-a", resolveAppBundleURL().path])) ?? 0
@@ -117,12 +117,12 @@ enum TailRemoteCLI {
         if let lastStatus {
             return emitStatus(lastStatus, includePeers: false)
         }
-        return failC("Timed out waiting for TailRemote host on 127.0.0.1:17581.")
+        return fail("Timed out waiting for TailRemote host on \(TSAccess.localAuthority).")
     }
 
     @inline(never)
     private static func runStop() -> Int32 {
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.reddawn.tailremote")
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: L18Build.identifier)
         let myPID = ProcessInfo.processInfo.processIdentifier
         var stopped = 0
         for app in running where app.processIdentifier != myPID {
@@ -310,26 +310,24 @@ enum TailRemoteCLI {
         let result = localRequest(method: "POST", path: "/api/direct", body: Data(json.utf8), timeout: 10)
         switch result {
         case .notRunning:
-            var cfg = SettingsStore.loadDirectNetwork()
+            var cfg = SettingsStore.loadDirectNetwork(firstRunEnabled: false)
             if let enabled = setEnabled { cfg.enabled = enabled }
             if let port = setPort {
                 guard DirectNetworkConfig.isValidPort(port) else {
-                    return failC("Direct port must be between 1024 and 65535 (excluding 7443 and 17581).")
+                    return failC("Direct port must be between 1024 and 65535 (excluding 7443, 17581 and 17582).")
                 }
                 cfg.port = UInt16(port)
             }
-            if rotateToken || (cfg.enabled && cfg.token.isEmpty) {
-                cfg.token = DirectNetworkConfig.generateToken()
+            guard !cfg.enabled || cfg.mapping.isConfigured else {
+                return failC("Configure port forwarding in the TailRemote app before enabling direct access.")
             }
+            cfg.prepareCode(wasListening: false, rotate: rotateToken)
             do {
                 try SettingsStore.saveDirectNetwork(cfg)
             } catch {
                 return fail(error.localizedDescription)
             }
-            var urls: [String] = []
-            for iface in DirectNetwork.interfaces() {
-                urls.append(DirectNetwork.shareURL(ip: iface.address, port: cfg.port, token: cfg.token))
-            }
+            let urls = [cfg.campusURL, CampusRoute.url(cfg.lanAddress, port: cfg.port)]
             let state = cfg.enabled ? "enabled" : "disabled"
             outKV("Direct:   ", state + " (port " + String(cfg.port) + "; starts on next `tailremote start`)")
             if cfg.enabled, !urls.isEmpty { printSectionC("URLs:", urls) }
@@ -681,7 +679,7 @@ enum TailRemoteCLI {
 
     @inline(never)
     private static func localRequest(method: UnsafePointer<CChar>, path: String, body: Data?, timeout: TimeInterval = 5) -> LocalRequestResult {
-        guard let url = URL(string: "http://127.0.0.1:17581" + path) else { return .transportError("Invalid local API URL.") }
+        guard let url = URL(string: "http://\(TSAccess.localAuthority)" + path) else { return .transportError("Invalid local API URL.") }
         let methodStr = String(cString: method)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = methodStr
@@ -689,7 +687,7 @@ enum TailRemoteCLI {
             req.setValue(localKey, forHTTPHeaderField: LocalKeyStore.headerName)
         }
         if methodStr != "GET" && methodStr != "HEAD" {
-            req.setValue("http://127.0.0.1:17581", forHTTPHeaderField: "Origin")
+            req.setValue("http://\(TSAccess.localAuthority)", forHTTPHeaderField: "Origin")
         }
         if let body {
             req.httpBody = body
@@ -733,11 +731,11 @@ enum TailRemoteCLI {
         if bundleURL.pathExtension == "app" {
             return bundleURL
         }
-        let systemApp = URL(fileURLWithPath: "/Applications/TailRemote.app")
+        let systemApp = URL(fileURLWithPath: "/Applications/TailRemote L18.app")
         if FileManager.default.fileExists(atPath: systemApp.path) {
             return systemApp
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/TailRemote.app")
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/TailRemote L18.app")
     }
 
     @inline(never)

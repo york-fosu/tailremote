@@ -286,8 +286,7 @@ final class PortEditorViewController: NSViewController {
         guard !isApplying else { return }
         let lang = AppLanguage.shared
         let trimmed = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let num = Int(trimmed), (1024...65535).contains(num),
-              num != Int(TSAccess.localPort), num != TSAccess.remotePort else {
+        guard let num = Int(trimmed), DirectNetworkConfig.isValidPort(num) else {
             setError(lang.t("direct.portInvalid"))
             return
         }
@@ -415,6 +414,8 @@ final class DirectShareCard: NSObject {
     var onSelectAddress: ((String) -> Void)?
     var onCopyLink: (() -> Void)?
     var onRotateToken: (() -> Void)?
+    var onSetFixed: ((Bool) -> Void)?
+    var onMapping: CampusEditor.Apply?
     var onSetPort: ((UInt16, @escaping @MainActor (String?) -> Void) -> Void)?
     var onCopyErrorForAI: (() -> Void)? {
         get { aiCopyButton.onClick }
@@ -436,12 +437,27 @@ final class DirectShareCard: NSObject {
     private let enableSwitch = NSSwitch()
 
     private let expandedStack = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 16)
-    private let noInterfaceLabel = HubTheme.makeLabel("", size: 12, color: .secondaryLabelColor)
     private let interfacePicker = HubActionControl()
     private let interfaceLabel = HubTheme.makeLabel("", size: 12.5, weight: .medium, monospaced: true)
-    private let interfaceChevron = HubTheme.makeSymbolView("chevron.up.down", size: 10, weight: .semibold, tint: .secondaryLabelColor)
+    private let interfaceChevron = HubTheme.makeSymbolView("chevron.down", size: 11, weight: .semibold, tint: .secondaryLabelColor)
     private let copyButton = ModernButton(variant: .primary, compact: false)
-    private let rotateButton = ModernButton(variant: .icon, compact: false, leadingSymbol: "arrow.clockwise")
+    private let rotateButton = ModernButton(variant: .secondary, compact: true, title: "换码", leadingSymbol: "arrow.clockwise")
+    private let fixedButton = NSButton(checkboxWithTitle: "固定", target: nil, action: nil)
+    private let mappingButton = ModernButton(variant: .secondary, compact: true, title: "映射设置")
+    private let warning = HubTheme.makeLabel("", size: 11.5, color: .secondaryLabelColor)
+    private let errorDetail = HubTheme.makeLabel("", size: 12, color: .systemOrange, singleLine: false)
+    private let timeline = CampusTimeline()
+    private var mapping = CampusMapping()
+    private var activeNICs: [DirectNetworkInterface] = []
+    private var activeQR: String?
+    private var codeFixed = true
+    private let codeTitle = HubTheme.makeLabel("", size: 12, weight: .medium, color: .secondaryLabelColor)
+    private let codeValue = HubTheme.makeLabel("", size: 24, weight: .semibold, monospaced: true)
+    private let codePolicy = HubTheme.makeLabel("", size: 11.5, color: .secondaryLabelColor)
+    private let revealButton = ModernButton(variant: .icon, compact: true, leadingSymbol: "eye.slash")
+    private var currentCode = ""
+    private var codeHidden = false
+    private var chinese = true
     private let aiCopyButton = ModernButton(variant: .secondary, compact: true, title: AppLanguage.shared.t("ai.copy"))
     private let aiRow = HubTheme.makeStack(orientation: .horizontal, alignment: .centerY, spacing: 8)
     private var qrBadge = QRCodeBadge()
@@ -477,7 +493,16 @@ final class DirectShareCard: NSObject {
         enableSwitch.target = self
         enableSwitch.action = #selector(switchToggled(_:))
 
-        let topRow = HubTheme.makeStack([iconBadge.view, headerTextStack, HubTheme.makeSpacer(minWidth: 8), enableSwitch], orientation: .horizontal, alignment: .centerY, spacing: 12)
+        mappingButton.onClick = { [weak self] in
+            guard let self, let window = self.view.window, let apply = self.onMapping else { return }
+            CampusEditor.present(in: window, mapping: self.mapping, port: self.currentPort,
+                                 interfaces: self.activeNICs, chinese: self.chinese, apply: apply)
+        }
+        fixedButton.target = self
+        fixedButton.action = #selector(fixedToggled(_:))
+        fixedButton.controlSize = .small
+        fixedButton.translatesAutoresizingMaskIntoConstraints = false
+        let topRow = HubTheme.makeStack([iconBadge.view, headerTextStack, HubTheme.makeSpacer(minWidth: 8), mappingButton, enableSwitch], orientation: .horizontal, alignment: .centerY, spacing: 12)
 
         interfacePicker.wantsLayer = true
         interfacePicker.translatesAutoresizingMaskIntoConstraints = false
@@ -490,6 +515,7 @@ final class DirectShareCard: NSObject {
         interfaceLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
         interfaceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         interfaceChevron.setContentHuggingPriority(.required, for: .horizontal)
+        interfaceChevron.pinSize(width: 16, height: 16)
         let pickerStack = HubTheme.makeStack(
             [interfaceLabel, HubTheme.makeSpacer(minWidth: 8, priority: .init(1)), interfaceChevron],
             orientation: .horizontal,
@@ -499,7 +525,7 @@ final class DirectShareCard: NSObject {
         interfacePicker.addSubview(pickerStack)
         pickerStack.pinEdges(to: interfacePicker, horizontal: 10, vertical: 0)
         interfacePicker.heightAnchor.constraint(equalToConstant: 34).isActive = true
-        interfacePicker.widthAnchor.constraint(lessThanOrEqualToConstant: 230).isActive = true
+        interfacePicker.widthAnchor.constraint(equalToConstant: 292).isActive = true
         interfacePicker.onAppearance = { ctrl, dark, hovering in
             guard let layer = ctrl.layer else { return }
             if dark {
@@ -524,31 +550,58 @@ final class DirectShareCard: NSObject {
         rotateButton.setContentHuggingPriority(.required, for: .horizontal)
         rotateButton.onClick = { [weak self] in self?.onRotateToken?() }
 
-        let buttonRow = HubTheme.makeStack([copyButton, rotateButton], orientation: .horizontal, alignment: .centerY, spacing: 8)
-        let leftControls = HubTheme.makeStack([noInterfaceLabel, interfacePicker, buttonRow], orientation: .vertical, alignment: .width, spacing: 12)
+        revealButton.onClick = { [weak self] in
+            self?.codeHidden.toggle()
+            self?.renderCode()
+        }
+        codeValue.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let codeCaption = HubTheme.makeStack([codeTitle, codePolicy], orientation: .vertical, alignment: .leading, spacing: 3)
+        let codeRow = HubTheme.makeStack([codeCaption, HubTheme.makeSpacer(minWidth: 4, priority: .init(1)),
+                                          codeValue, revealButton, fixedButton, rotateButton],
+                                         orientation: .horizontal, alignment: .centerY, spacing: 8)
+        let leftControls = HubTheme.makeStack([interfacePicker, copyButton], orientation: .vertical, alignment: .width, spacing: 12)
         leftControls.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         let bodyRow = HubTheme.makeStack([leftControls, HubTheme.makeSpacer(minWidth: 8, priority: .init(1)), qrBadge.view], orientation: .horizontal, alignment: .centerY, spacing: 14)
 
         expandedStack.addArrangedSubview(HubTheme.makeDivider(alpha: 0.45))
+        expandedStack.addArrangedSubview(codeRow)
         expandedStack.addArrangedSubview(bodyRow)
+        expandedStack.addArrangedSubview(timeline.view)
+        errorDetail.preferredMaxLayoutWidth = 286
+        aiRow.addArrangedSubview(errorDetail)
 
         aiRow.addArrangedSubview(aiCopyButton)
         aiRow.addArrangedSubview(HubTheme.makeSpacer(priority: .init(1)))
         aiRow.isHidden = true
 
-        let rootStack = HubTheme.makeStack([topRow, aiRow, expandedStack], orientation: .vertical, alignment: .width, spacing: 12)
+        let rootStack = HubTheme.makeStack([topRow, aiRow, expandedStack, warning], orientation: .vertical, alignment: .width, spacing: 12)
         view.addSubview(rootStack)
         rootStack.pinEdges(to: view)
     }
 
     func update(state: HubState, lang: AppLanguage) {
-        titleLabel.stringValue = lang.t("direct.title")
+        chinese = lang.resolvedCode.hasPrefix("zh")
+        mapping = state.mapping
+        activeNICs = state.directInterfaces
+        codeFixed = state.codeFixed
+        activeQR = state.directQRURL
+        timeline.update(state.activity, chinese: chinese)
+        titleLabel.stringValue = chinese ? "校园网与局域网" : "Campus & LAN"
+        warning.stringValue = chinese ? "HTTP 明文传输  ·  链接和二维码含校验码，只在可信网络使用" : "Plain HTTP  ·  Link and QR include the code. Use trusted networks only."
+        warning.toolTip = warning.stringValue
+        mappingButton.configure(title: chinese ? "映射设置" : "Mapping", leadingSymbol: "slider.horizontal.3")
+        fixedButton.state = codeFixed ? .on : .off
+        fixedButton.title = chinese ? "固定" : "Pin"
+        fixedButton.toolTip = chinese ? "勾选后保留当前码，取消后每次开启直连都会换码" : "Keep this code across restarts"
+        rotateButton.configure(title: chinese ? "换码" : "Reset", leadingSymbol: "arrow.clockwise")
+        enableSwitch.setAccessibilityLabel(chinese ? "启用直连" : "Enable direct access")
         currentPort = state.directPort
         portLabel.stringValue = ":\(state.directPort)"
         portPill.customAccessibilityLabel = "\(lang.t("direct.portTitle")) :\(state.directPort)"
         portPill.toolTip = lang.t("direct.portTooltip")
         iconBadge.configure(symbol: "network", tone: state.directEnabled ? .accent : .muted)
 
+        errorDetail.stringValue = state.directError ?? ""
         if state.directError != nil {
             subtitleLabel.stringValue = lang.t("ai.directFailed")
             subtitleLabel.textColor = .systemOrange
@@ -557,45 +610,78 @@ final class DirectShareCard: NSObject {
         } else {
             aiRow.isHidden = true
             if state.directEnabled {
-                subtitleLabel.stringValue = lang.t("direct.active")
+                subtitleLabel.stringValue = state.directListening ?
+                    (chinese ? "监听 \(mapping.lanAddress):\(state.directPort)" : "Listening on \(mapping.lanAddress):\(state.directPort)") :
+                    (chinese ? "正在启动…" : "Starting…")
                 subtitleLabel.textColor = .secondaryLabelColor
             } else {
-                subtitleLabel.stringValue = lang.t("direct.inactive")
+                if mapping.isConfigured {
+                    subtitleLabel.stringValue = chinese ? "已关闭  ·  \(mapping.campusAddress):\(state.campusPort)" : "Off  ·  \(mapping.campusAddress):\(state.campusPort)"
+                } else {
+                    subtitleLabel.stringValue = chinese ? "请先设置端口映射" : "Configure port forwarding first"
+                }
                 subtitleLabel.textColor = .secondaryLabelColor
             }
         }
 
         enableSwitch.state = state.directEnabled ? .on : .off
         expandedStack.isHidden = !state.directEnabled
+        currentCode = state.directEnabled ? state.directToken : ""
+        renderCode()
 
         if !state.directEnabled {
+            qrBadge.update(url: nil)
             return
         }
 
-        currentInterfaces = state.directInterfaces
-        if state.directInterfaces.isEmpty {
-            noInterfaceLabel.stringValue = lang.t("direct.noInterface")
-            noInterfaceLabel.isHidden = false
-            interfacePicker.isHidden = true
-            selectedInterfaceAddress = nil
-        } else {
-            noInterfaceLabel.isHidden = true
-            interfacePicker.isHidden = false
-            let selected = state.directInterfaces.first(where: { $0.address == state.selectedDirectAddress })
-                ?? state.directInterfaces[0]
-            selectedInterfaceAddress = selected.address
-            interfaceLabel.stringValue = selected.label
-            interfacePicker.customAccessibilityLabel = selected.label
-            interfaceChevron.isHidden = state.directInterfaces.count <= 1
-        }
+        currentInterfaces = [
+            DirectNetworkInterface(name: "campus", address: mapping.campusAddress,
+                label: (chinese ? "校园网" : "Campus") + "  ·  \(mapping.campusAddress):\(state.campusPort)"),
+            DirectNetworkInterface(name: "lan", address: mapping.lanAddress,
+                label: (chinese ? "局域网" : "LAN") + "  ·  \(mapping.lanAddress):\(state.directPort)")
+        ]
+        let selected = currentInterfaces[state.usesLAN ? 1 : 0]
+        selectedInterfaceAddress = selected.address
+        interfaceLabel.stringValue = selected.label
+        interfacePicker.customAccessibilityLabel = selected.label
+        interfacePicker.toolTip = CampusRoute.url(state.sharingIP, port: state.sharingPort)
 
         let shareURL = state.directShareURL
-        configureShareCopyButton(copyButton, copied: state.directCopied, lang: lang)
+        copyButton.variant = state.directCopied ? .success : .primary
+        copyButton.configure(title: state.directCopied ? lang.t("share.copied") : (chinese ? "复制带码链接" : "Copy link with code"),
+                             leadingSymbol: state.directCopied ? "checkmark" : "link")
         copyButton.isEnabled = (shareURL != nil)
         let rotateHelp = lang.t("direct.rotateHelp")
         rotateButton.toolTip = rotateHelp
         rotateButton.customAccessibilityLabel = rotateHelp
-        qrBadge.update(url: state.directQRURL)
+        rotateButton.isEnabled = !currentCode.isEmpty
+        fixedButton.isEnabled = !currentCode.isEmpty
+    }
+
+    private func renderCode() {
+        if codeFixed {
+            codeTitle.stringValue = chinese ? "连接校验码 · 固定" : "Passcode · Fixed"
+            codePolicy.stringValue = chinese ? "重启不变，手动换码" : "Until manual reset"
+        } else {
+            codeTitle.stringValue = chinese ? "连接校验码 · 动态" : "Passcode · Dynamic"
+            codePolicy.stringValue = chinese ? "重启或重新开启时更换" : "Changes on restart"
+        }
+        qrBadge.update(url: codeHidden ? nil : activeQR)
+        let hidden = codeHidden || currentCode.isEmpty
+        codeValue.font = .monospacedSystemFont(ofSize: currentCode.count > 6 ? 11 : 24, weight: .semibold)
+        codeValue.stringValue = hidden ? "••••••" : currentCode
+        codeValue.isSelectable = !hidden
+        codeValue.setContentCompressionResistancePriority(currentCode.count > 6 ? .defaultLow : .required, for: .horizontal)
+        revealButton.configure(title: "", leadingSymbol: codeHidden ? "eye" : "eye.slash")
+        let title = codeHidden ? (chinese ? "显示校验码" : "Show passcode")
+                               : (chinese ? "隐藏校验码" : "Hide passcode")
+        revealButton.customAccessibilityLabel = title
+        revealButton.toolTip = title
+        revealButton.isEnabled = !currentCode.isEmpty
+    }
+
+    @objc private func fixedToggled(_ sender: NSButton) {
+        onSetFixed?(sender.state == .on)
     }
 
     @objc private func switchToggled(_ sender: NSSwitch) {

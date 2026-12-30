@@ -7,6 +7,7 @@ import Network
 enum TailRemoteApp {
     static func main() {
         if CommandLine.arguments.contains("--daemon") {
+            guard !L18Build.isApp else { return }
             PrivilegedInputDaemon.run()
         }
         if TailRemoteCLI.shouldHandle(CommandLine.arguments) {
@@ -92,7 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == AEKeyword(keyAELaunchedAsLogInItem)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = Self.makeStatusBarIcon()
-        statusItem.button?.toolTip = "TailRemote"
+        statusItem.button?.toolTip = "TailRemote L18"
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
@@ -123,7 +124,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return (entry.url, entry.name)
                 }
             },
-            localKeyURL: localKeyURL
+            localKeyURL: localKeyURL,
+            campus: host.campusActivity
         )
         host.onDirectConfigChanged = { [server] config, done in
             guard let server else { done(nil); return }
@@ -150,6 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
             if uiTestMode { return }
             #endif
+            guard !L18Build.isApp else { return }
             LoginItemService.configureIfNeeded { [weak self] in
                 self?.mainWindow?.model.refreshLocal()
             }
@@ -182,9 +185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.host.updateDirect(enabled: true) { [weak self] result in
                         if case .failure(let error) = result {
                             NSLog("TailRemote Direct Network: %@", error.localizedDescription)
-                        } else {
-                            self?.mainWindow?.model.refreshLocal()
                         }
+                        self?.mainWindow?.model.refreshLocal()
                     }
                 }
                 Task { [weak self] in
@@ -193,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     catch { self.host.displayError = error.localizedDescription }
                     self.mainWindow?.model.refreshLocal()
                 }
+                if L18Build.isApp && self.mainWindow?.model.shareTab != .tailscale { return }
                 self.updater.startAutomaticChecks()
                 self.startTailnetObservers()
                 await self.connectTailnet()
@@ -270,6 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func syncTailnetStatus(logErrors: Bool = false) async {
+        if L18Build.isApp, mainWindow?.model.shareTab != .tailscale { return }
         #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
         if UITestHarness.isEnabled(CommandLine.arguments) { return }
         #endif
@@ -359,7 +363,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let title = startupError ?? (host.access == nil
             ? AppLanguage.t("menu.local")
             : AppLanguage.t("menu.connected", ["count": "\(host.media.sessionCount)"]))
-        menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+        let label = L18Build.isApp ? "TailRemote L18  ·  \(title)" : title
+        menu.addItem(withTitle: label, action: nil, keyEquivalent: "")
         menu.addItem(.separator())
         for item in makePeerItems() {
             menu.addItem(item)
@@ -402,6 +407,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        if L18Build.isApp && mainWindow?.model.shareTab != .tailscale { return }
         menuDiscoveryGen &+= 1
         openMenu = menu
         let gen = menuDiscoveryGen

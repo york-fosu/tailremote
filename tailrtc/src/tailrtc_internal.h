@@ -503,6 +503,7 @@ struct tailrtc_s {
     tailrtc_sock_t sock;
     int is_dual_stack;
     uint16_t local_port;
+    uint16_t advertised_port;
 #if defined(_WIN32)
     WSAEVENT sock_event;
     HANDLE wake_event;

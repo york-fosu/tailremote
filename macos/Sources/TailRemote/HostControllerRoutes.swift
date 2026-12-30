@@ -217,12 +217,23 @@ extension HostController {
         do {
             let parsed = try parseOffer(req)
             let hostIPs: [String]
+            var udpPort: UInt16 = 0
+            var advertisedPort: UInt16 = 0
+            var interfaceIndex: UInt32 = 0
             let viewer: TSAccess.Node?
             if req.direct {
-                guard let hostIP = DirectNetwork.resolveHostIP(hostHeader: req.hostHeader, clientIP: req.clientIP) else {
-                    throw PlatformError("No active IPv4 interface available for Direct Network.", status: 500)
+                guard let route = directConfig.route(authority: req.hostHeader, local: directInterfaces()) else {
+                    throw PlatformError("当前地址与直连地址不匹配，请重新打开 Mac 上显示的入口。", status: 403)
                 }
-                hostIPs = [hostIP]
+                hostIPs = [route.address]
+                udpPort = route.udpPort
+                advertisedPort = route.advertisedPort
+                if udpPort != 0 {
+                    let nic = try directConfig.selectedLAN()
+                    interfaceIndex = if_nametoindex(nic.name)
+                    guard interfaceIndex > 0 else { throw PlatformError("局域网网卡已断开。", status: 409) }
+                    campusActivity.record(\.offer)
+                }
                 viewer = nil
             } else {
                 let link: TSAccess.Link
@@ -242,6 +253,7 @@ extension HostController {
                 codec: parsed.codec, preferredCodec: parsed.preferredCodec, hdr: parsed.hdr, hevcLevel: parsed.hevcLevel,
                 maxCaptureSize: parsed.maxCaptureSize, audio: parsed.audio,
                 hostIPs: hostIPs, viewer: viewer, direct: req.direct,
+                udpPort: udpPort, advertisedPort: advertisedPort, interfaceIndex: interfaceIndex, campus: udpPort == 0 ? nil : campusActivity,
                 ownerClientIP: Self.normalizeClientIP(req.clientIP),
                 switchDirection: parsed.switchDirection, clientID: parsed.clientID, trace: parsed.trace
             )

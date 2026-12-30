@@ -1,7 +1,11 @@
 import Foundation
 
 extension HostHTTPServer {
-    private static let directCookieName = "tr_direct"
+    // Cookies do not isolate by port. Keep this browser's saved sessions from
+    // overwriting those of the upstream app or another mapped L18 host.
+    private var directCookieName: String {
+        campus == nil ? "tr_direct" : "tr_l18_\(directConfig.campusPort)"
+    }
     private static let authWindowSeconds: TimeInterval = 60
     private static let authMaxFailures = 5
     private static let authMaxTrackedPeers = 256
@@ -21,7 +25,17 @@ extension HostHTTPServer {
         // Direct Network listener is plain HTTP exposed directly on LAN/VPN; never trust
         // client-supplied X-Forwarded-Proto or X-Forwarded-For headers.
         let origin = "http://" + host
-        let peerIP = request.clientIP
+        let peerIP = DirectNetwork.normalizeMappedIPv4(String(request.clientIP.prefix { $0 != "%" }))
+        let requestIsCampus = host == "\(directConfig.campusAddress):\(directConfig.campusPort)"
+        if let campus {
+            // The router preserves the browser's HTTP Host. Do not accept arbitrary
+            // names, public sources or forwarding headers as identity.
+            let isLAN = host == "\(directConfig.lanAddress):\(directConfig.port)"
+            guard requestIsCampus || isLAN,
+                  CampusRoute.isPrivateIPv4(peerIP) || (directLoopbackOnly && peerIP == "127.0.0.1")
+            else { return .error("请使用 Mac 上显示的私网 IP 和端口。", status: 403) }
+            if requestIsCampus && request.method == "GET" && request.path == "/" { campus.record(\.page) }
+        }
 
         // Short QR/link bootstrap: GET /T/<token> or /t/<token> sets HttpOnly cookie and redirects to /.
         if request.method == "GET",
@@ -34,13 +48,15 @@ extension HostHTTPServer {
                 let matchedToken = directConfig.token
                 if DirectNetworkConfig.tokenMatches(pathToken, expected: matchedToken) {
                     clearAuthFailures(peerIP)
+                    guard let cookie = issueDirectCookie(token: matchedToken, peerIP: peerIP, requestIsCampus: requestIsCampus)
+                        else { return .error("Unable to create browser session.", status: 500) }
                     return HostResponse(
                         status: 302,
                         headers: [
                             "location": "/",
                             "cache-control": "no-store",
                             "referrer-policy": "no-referrer",
-                            "set-cookie": makeDirectCookie(token: matchedToken),
+                            "set-cookie": cookie,
                             "x-frame-options": "DENY",
                             "x-content-type-options": "nosniff"
                         ]
@@ -68,8 +84,10 @@ extension HostHTTPServer {
             let matchedToken = directConfig.token
             if DirectNetworkConfig.tokenMatches(queryToken, expected: matchedToken) {
                 clearAuthFailures(peerIP)
+                guard let cookie = issueDirectCookie(token: matchedToken, peerIP: peerIP, requestIsCampus: requestIsCampus)
+                    else { return .error("Unable to create browser session.", status: 500) }
                 let base = await response(to: request, local: false, direct: true, origin: origin, clientIP: peerIP, hostHeader: host, inlineStatus: true)
-                return makeBootstrapResponse(base: base, path: request.path, token: matchedToken)
+                return makeBootstrapResponse(base: base, path: request.path, cookie: cookie)
             }
             recordAuthFailure(peerIP)
         }
@@ -88,7 +106,15 @@ extension HostHTTPServer {
             if let retryAfter = rateLimitRetryAfter(peerIP) {
                 return rateLimitedResponse(retryAfter: retryAfter)
             }
-            if !directConfig.token.isEmpty && DirectNetworkConfig.constantTimeEqual(cookieValue, directConfig.token) {
+            let valid: Bool
+            if campus != nil {
+                let browser = campusLogins[cookieValue]
+                valid = browser?.peer == peerIP && browser?.isCampus == requestIsCampus &&
+                        (browser?.expires ?? .distantPast) > Date()
+            } else {
+                valid = !directConfig.token.isEmpty && DirectNetworkConfig.constantTimeEqual(cookieValue, directConfig.token)
+            }
+            if valid {
                 authenticated = true
             } else {
                 recordAuthFailure(peerIP)
@@ -116,8 +142,7 @@ extension HostHTTPServer {
         return resp
     }
 
-    private func makeBootstrapResponse(base: HostResponse, path: String, token: String) -> HostResponse {
-        let cookie = makeDirectCookie(token: token)
+    private func makeBootstrapResponse(base: HostResponse, path: String, cookie: String) -> HostResponse {
         if base.status == 200, base.headers["content-type"]?.lowercased().hasPrefix("text/html") == true {
             var respHeaders = base.headers
             respHeaders["cache-control"] = "no-store"
@@ -192,6 +217,7 @@ extension HostHTTPServer {
         if let retryAfter = rateLimitRetryAfter(peerIP) {
             return rateLimitedResponse(retryAfter: retryAfter)
         }
+        let currentConfig = directConfig
         let body: Data
         do {
             body = try await request.readBodyData(maxBytes: 4096)
@@ -200,10 +226,12 @@ extension HostHTTPServer {
         } catch {
             return .error("Enter the passcode to connect.", status: 400, authRequired: true)
         }
-        return completeDirectAuth(body: body, peerIP: peerIP)
+        guard directConfig == currentConfig else { return .error("直连设置已更改。", status: 401, authRequired: true) }
+        return completeDirectAuth(body: body, peerIP: peerIP,
+                                  requestIsCampus: request.headers["host"] == "\(directConfig.campusAddress):\(directConfig.campusPort)")
     }
 
-    private func completeDirectAuth(body: Data, peerIP: String) -> HostResponse {
+    private func completeDirectAuth(body: Data, peerIP: String, requestIsCampus: Bool) -> HostResponse {
         guard directConfig.enabled else {
             return .error("Direct access has expired.", status: 401, authRequired: true)
         }
@@ -219,9 +247,11 @@ extension HostHTTPServer {
             return .error("Incorrect passcode.", status: 401, authRequired: true)
         }
         clearAuthFailures(peerIP)
+        guard let cookie = issueDirectCookie(token: directConfig.token, peerIP: peerIP, requestIsCampus: requestIsCampus)
+            else { return .error("Unable to create browser session.", status: 500) }
         do {
             return try .json(["ok": true], status: 200, extraHeaders: [
-                "Set-Cookie": makeDirectCookie(token: directConfig.token)
+                "Set-Cookie": cookie
             ])
         } catch {
             return .error(error.localizedDescription, status: 500)
@@ -233,18 +263,32 @@ extension HostHTTPServer {
         for part in cookieHeader.split(separator: ";") {
             let trimmed = part.trimmingCharacters(in: .whitespaces)
             guard let eq = trimmed.firstIndex(of: "=") else { continue }
-            if trimmed[..<eq] == Self.directCookieName {
+            if trimmed[..<eq] == directCookieName {
                 return String(trimmed[trimmed.index(after: eq)...])
             }
         }
         return nil
     }
 
-    private func makeDirectCookie(token: String) -> String {
-        "\(Self.directCookieName)=\(token); HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
+    private func issueDirectCookie(token: String, peerIP: String, requestIsCampus: Bool) -> String? {
+        if let campus {
+            // Both QR and typed-code logins issue a separate, expiring browser
+            // credential. The initial HTTP URL itself remains sensitive.
+            let id = LocalKeyStore.generateKey()
+            guard !id.isEmpty else { return nil }
+            let now = Date()
+            campusLogins = campusLogins.filter { $0.value.expires > now }
+            if campusLogins.count >= 32, let oldest = campusLogins.min(by: { $0.value.expires < $1.value.expires }) {
+                campusLogins[oldest.key] = nil
+            }
+            campusLogins[id] = (peerIP, requestIsCampus, now.addingTimeInterval(43200))
+            if requestIsCampus { campus.record(\.auth) }
+            return "\(directCookieName)=\(id); HttpOnly; SameSite=Lax; Path=/; Max-Age=43200"
+        }
+        return "\(directCookieName)=\(token); HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
     }
 
     private func makeClearDirectCookie() -> String {
-        "\(Self.directCookieName)=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+        "\(directCookieName)=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
     }
 }

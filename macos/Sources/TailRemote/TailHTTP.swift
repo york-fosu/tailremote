@@ -192,6 +192,8 @@ actor TailHTTPServer {
     private let host: String
     private let port: UInt16
     private let reuse: Bool
+    private let interface: NWInterface?
+    private let onAccept: (@Sendable () -> Void)?
     private let timeout: TimeInterval
     private let pacer: HTTPTransferPacer
     private var listener: NWListener?
@@ -204,16 +206,40 @@ actor TailHTTPServer {
     private var transfers: [UUID: Task<Void, Never>] = [:]
     private(set) var listeningPort: UInt16?
 
-    init(host: String, port: UInt16, reuse: Bool = false, timeout: TimeInterval = 300, pacer: HTTPTransferPacer = .shared) {
+    init(host: String, port: UInt16, reuse: Bool = false, timeout: TimeInterval = 300, pacer: HTTPTransferPacer = .shared,
+         interface: NWInterface? = nil, onAccept: (@Sendable () -> Void)? = nil) {
         self.host = host; self.port = port; self.reuse = reuse; self.timeout = timeout; self.pacer = pacer
+        self.interface = interface
+        self.onAccept = onAccept
     }
     func waitUntilListening() async throws {
         if let startup { return try startup.get() }
         try await withCheckedThrowingContinuation { waiters.append($0) }
     }
+    // A scoped NWListener may report .ready alongside an existing reusable
+    // wildcard listener. Check the target address without sharing or listening.
+    private func checkExclusiveIPv4Port() throws {
+        guard !reuse, port != 0, CampusRoute.isPrivateIPv4(host) else { return }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { Darwin.close(fd) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr(host)
+        address.sin_port = port.bigEndian
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
     func run(onListening: @escaping @Sendable () async throws -> Void = {}, handler: @escaping Handler) async throws {
         do {
+            try checkExclusiveIPv4Port()
             let parameters = NWParameters.tcp
+            if let interface { parameters.requiredInterface = interface }
             parameters.defaultProtocolStack.applicationProtocols.insert(NWProtocolFramer.Options(definition: HTTPStream.definition), at: 0)
             parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
             parameters.allowLocalEndpointReuse = reuse
@@ -274,6 +300,7 @@ actor TailHTTPServer {
     }
     private func accept(_ connection: NWConnection, handler: @escaping Handler) {
         guard !stopping else { connection.cancel(); return }
+        onAccept?()
         let id = UUID()
         connections[id] = connection
         let queue = DispatchQueue(label: "TailRemote.TailHTTPConnection", qos: .userInitiated)
