@@ -42,6 +42,20 @@
 
 <br />
 
+## L18 macOS fork
+
+L18 is based on TailRemote v2.5.1 and adds browser-based access across trusted private subnets on macOS.
+
+- **Router port forwarding.** Use the HTTP viewer and WebRTC media through a configured TCP and UDP port mapping to a selected Mac interface. Direct access is opt-in.
+- **Connection passcodes.** View the active passcode, choose fixed or dynamic mode, and rotate it manually. Copied links and QR codes include the current passcode.
+- **Connection diagnostics.** See the latest times for the TCP connection, page load, authentication, video request, and media connection.
+
+[L18 setup and macOS build](L18.md) · [Changes in PR #1](https://github.com/york-fosu/tailremote/pull/1)
+
+Thanks to LewisOrton for creating TailRemote and sharing it as open source. [Upstream TailRemote](https://github.com/LewisOrton/tailremote)
+
+<br />
+
 ## Real-World Benchmark
 
 <div align="center">
